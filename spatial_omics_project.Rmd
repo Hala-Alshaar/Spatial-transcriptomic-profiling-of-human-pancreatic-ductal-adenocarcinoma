@@ -1,0 +1,611 @@
+---
+title: "spatial_omics_project"
+output: html_document
+date: "2026-05-20"
+---
+
+```{r setup, include=FALSE}
+# used packages
+library(tidyverse)
+library(Seurat)
+library(patchwork)
+library(ggplot2)
+
+library(AnnotationDbi)
+library(org.Hs.eg.db)
+library(clusterProfiler)
+library(EnhancedVolcano)
+
+library(SingleR)
+library(celldex)
+
+library(CellChat)
+library(monocle3)
+library(SeuratWrappers)
+library(spatialLIBD)
+# Load counts
+```
+
+## Analysis workflow
+
+## Loading the datasets
+
+```{r cars}
+# Load counts A1
+counts <- Read10X(
+  data.dir = "GSE327056_RAW/GSM9647219_A1/filtered_feature_bc_matrix"
+)
+
+# Create Seurat object
+A1 <- CreateSeuratObject(counts = counts)
+
+# Add spatial image
+A1[["slice1"]] <- Read10X_Image(
+  image.dir = "GSE327056_RAW/GSM9647219_A1/spatial"
+)
+
+DefaultAssay(A1) <- "RNA"
+##B1
+counts <- Read10X(
+  data.dir = "GSE327056_RAW/GSM9647220_B1/filtered_feature_bc_matrix"
+)
+
+B1 <- CreateSeuratObject(counts = counts)
+
+B1[["slice1"]] <- Read10X_Image(
+  image.dir = "GSE327056_RAW/GSM9647220_B1/spatial"
+)
+
+DefaultAssay(B1) <- "RNA"
+##C1
+counts <- Read10X(
+  data.dir = "GSE327056_RAW/GSM9647221_c1/filtered_feature_bc_matrix"
+)
+
+C1 <- CreateSeuratObject(counts = counts)
+
+C1[["slice1"]] <- Read10X_Image(
+  image.dir = "GSE327056_RAW/GSM9647221_c1/spatial"
+)
+
+DefaultAssay(C1) <- "RNA"
+##D1
+counts <- Read10X(
+  data.dir = "GSE327056_RAW/GSM9647222_D1/filtered_feature_bc_matrix"
+)
+
+# Create object
+D1 <- CreateSeuratObject(counts = counts)
+
+# Add image
+D1[["slice1"]] <- Read10X_Image(
+  image.dir = "GSE327056_RAW/GSM9647222_D1/spatial"
+)
+
+DefaultAssay(D1) <- "RNA"
+
+```
+
+## Quality Control
+
+Remove technical noise
+
+### QC metrics
+
+```{r pressure, echo=FALSE}
+objs <- list(A1, B1, C1, D1)
+
+objs <- lapply(objs, function(x) {
+  x$percent.mt <- PercentageFeatureSet(x, pattern = "^MT-")
+  x
+})
+```
+
+Note that the `echo = FALSE` parameter was added to the code chunk to prevent printing of the R code that generated the plot.
+
+### QC visualization (spot-level biology sanity check)
+
+RNA complexity
+
+sequencing depth
+
+mitochondrial stress
+
+spatial structure
+
+```{r}
+VlnPlot(objs[[1]], features = c("nFeature_RNA", "nCount_RNA", "percent.mt"))
+SpatialFeaturePlot(objs[[1]], features = "nCount_RNA")
+
+```
+
+###Filtering (remove low-quality spots)
+
+```{r}
+objs <- lapply(objs, function(x) {
+  subset(x,
+    subset =
+      nFeature_RNA > 200 &
+      nFeature_RNA < 8000 &
+      percent.mt < 20
+  )
+})
+```
+
+## Normalization
+
+```{r}
+objs <- lapply(objs, function(x) {
+  SCTransform(x, assay = "RNA", new.assay.name = "SCT", verbose = FALSE)
+})
+```
+
+## Integration (shared biological space across samples)
+
+```{r}
+features <- SelectIntegrationFeatures(objs, nfeatures = 3000)
+
+objs <- PrepSCTIntegration(objs, anchor.features = features)
+
+anchors <- FindIntegrationAnchors(
+  object.list = objs,
+  normalization.method = "SCT",
+  anchor.features = features
+)
+
+combined <- IntegrateData(anchorset = anchors, normalization.method = "SCT")
+```
+
+## Global Tissue Structure (Dimensional reduction)
+
+“What are the main transcriptional programs across tissue?”
+
+```{r}
+combined <- RunPCA(combined)
+
+ElbowPlot(combined)
+
+combined <- RunUMAP(combined, dims = 1:30)
+combined <- FindNeighbors(combined, dims = 1:30)
+combined <- FindClusters(combined, resolution = 0.5)
+```
+
+## Sample composition + tumor structure
+
+```{r}
+DimPlot(combined, group.by = "sample")
+DimPlot(combined, label = TRUE)
+```
+
+## Spatial Biology (tissue context validation)
+
+Validate known biology per tissue
+
+```{r}
+tumor_genes <- c("EPCAM","KRT19","MSLN")
+stroma_genes <- c("COL1A1","COL3A1","ACTA2")
+normal_genes <- c("PRSS1","CPA1","REG1A")
+
+SpatialFeaturePlot(B1, features = tumor_genes)
+SpatialFeaturePlot(C1, features = stroma_genes)
+SpatialFeaturePlot(D1, features = normal_genes)
+```
+
+## Cell Type Annotation (Biological identity layer)
+
+Map transcriptional clusters → real cell types
+
+```{r}
+ref <- HumanPrimaryCellAtlasData()
+
+pred <- SingleR(
+  test = GetAssayData(combined, assay = "SCT", layer = "data"),
+  ref = ref,
+  labels = ref$label.main
+)
+
+combined$celltype <- pred$labels
+
+DimPlot(combined, group.by = "celltype", label = TRUE)
+Idents(combined) <- "celltype"
+```
+
+## Differential Expression (Biological comparisons)
+
+```{r}
+Idents(combined) <- "sample"
+
+tumor_vs_adjacent <- FindMarkers(combined, "Tumor", "Adjacent")
+tumor_vs_normal   <- FindMarkers(combined, "Tumor", "Normal")
+adjacent_vs_normal <- FindMarkers(combined, "Adjacent", "Normal")
+stroma_vs_normal   <- FindMarkers(combined, "Tumor_Stroma", "Normal")
+
+```
+
+## Key Gene Programs (Visualization)
+
+```{r}
+EnhancedVolcano(
+  tumor_vs_normal,
+  lab = rownames(tumor_vs_normal),
+
+  x = "avg_log2FC",
+  y = "p_val_adj",
+
+  title = "Tumor vs Normal",
+  subtitle = "Differentially Expressed Genes",
+
+  pCutoff = 0.05,
+  FCcutoff = 1,
+
+  pointSize = 2,
+  labSize = 3
+)
+
+EnhancedVolcano(
+  tumor_vs_adjacent,
+  lab = rownames(tumor_vs_adjacent),
+
+  x = "avg_log2FC",
+  y = "p_val_adj",
+
+  title = "Tumor vs Adjacent",
+  subtitle = "Differentially Expressed Genes",
+
+  pCutoff = 0.05,
+  FCcutoff = 1,
+
+  pointSize = 2,
+  labSize = 3
+)
+
+```
+
+## Signature Discovery
+
+Top DEGs → tissue programs
+
+```{r}
+top_genes <- tumor_vs_normal %>%
+  rownames_to_column("gene") %>%
+  arrange(desc(avg_log2FC)) %>%
+  slice(1:20)
+
+DoHeatmap(combined, features = top_genes$gene)
+```
+
+## Pathway Enrichment (functional interpretation)
+
+```{r}
+sig_genes <- tumor_vs_normal %>%
+  rownames_to_column("gene") %>%
+  filter(p_val_adj < 0.05)
+
+entrez <- mapIds(org.Hs.eg.db,
+  keys = sig_genes$gene,
+  column = "ENTREZID",
+  keytype = "SYMBOL"
+)
+
+ego <- enrichGO(entrez, OrgDb = org.Hs.eg.db, ont = "BP")
+
+dotplot(ego)
+```
+
+## Cell–Cell Communication
+
+```{r}
+data.input <- combined[["SCT"]]$data
+meta <- data.frame(
+  celltype = combined$celltype
+)
+
+rownames(meta) <- colnames(combined)
+
+cellchat <- createCellChat(
+  object = GetAssayData(combined, assay = "SCT", layer = "data"),
+  meta = meta,
+  group.by = "celltype"
+)
+
+cellchat@DB <- CellChatDB.human
+
+cellchat <- subsetData(cellchat)
+cellchat <- identifyOverExpressedGenes(cellchat)
+cellchat <- identifyOverExpressedInteractions(cellchat)
+
+cellchat <- computeCommunProb(cellchat)
+
+cellchat <- aggregateNet(cellchat)
+
+netVisual_circle(cellchat@net$count)
+```
+
+```{r}
+par(mar = c(1,1,1,1))
+
+netVisual_circle(
+  cellchat@net$count,
+  vertex.weight = rowSums(cellchat@net$count),
+  weight.scale = TRUE,
+  edge.weight.max = max(cellchat@net$count),
+  edge.width.max = 8,
+  label.edge = FALSE,
+  vertex.label.cex = 0.8
+)
+```
+
+## Tumor Biology Programs (functional scoring)
+
+PDAC subtype programs
+
+```{r}
+
+classical_genes <- c(
+  "GATA6","KRT19","MSLN","MUC1","HNF1A","EPCAM"
+)
+
+basal_genes <- c(
+  "KRT5","KRT14","KRT17","TP63","LAMC2","S100A2"
+)
+
+emt_genes <- c(
+  "VIM","ZEB1","SNAI1","TWIST1","FN1"
+)
+
+combined <- AddModuleScore(combined, list(classical_genes), name="Classical")
+combined <- AddModuleScore(combined, list(basal_genes), name="Basal")
+combined <- AddModuleScore(combined, list(emt_genes), name="EMT")
+```
+
+```{r}
+meta <- combined@meta.data[colnames(B1), c("Classical1", "Basal1", "EMT1")]
+B1 <- AddMetaData(B1, meta)
+
+SpatialFeaturePlot(
+  B1,
+  features = c(
+    "Classical1",
+    "Basal1",
+    "EMT1"
+  )
+)
+```
+
+## Tumor States (biology classification)
+
+Hybrid EMT–epithelial states
+
+```{r}
+combined$hybrid_state <- ifelse(
+  combined$Classical1 > 0 & combined$Basal1 > 0,
+  "Hybrid",
+  "NonHybrid"
+)
+
+DimPlot(combined, group.by = "hybrid_state")
+
+```
+
+## Microenvironment Interactions
+
+Stromal–EMT coupling
+
+```{r}
+stromal <- FetchData(combined, c("COL1A1","COL3A1","ACTA2"))
+emt <- FetchData(combined, "EMT1")
+
+cor.test(rowMeans(stromal), emt$EMT1, method = "spearman")
+```
+
+## Spatial Trajectory (development / progression)
+
+```{r}
+cds <- as.cell_data_set(combined)
+
+cds <- cluster_cells(cds)
+cds <- learn_graph(cds)
+cds <- order_cells(cds)
+
+plot_cells(cds, color_cells_by = "pseudotime")
+```
+
+## CELL NUMBER IN EACH SPOT
+
+```{r}
+celltype_counts <- as.data.frame(
+  table(combined$sample, combined$celltype)
+)
+
+colnames(celltype_counts) <- c(
+  "Sample",
+  "CellType",
+  "Spots"
+)
+
+celltype_counts
+
+celltype_props <- celltype_counts %>%
+  group_by(Sample) %>%
+  mutate(
+    Percentage = Spots / sum(Spots) * 100
+  )
+
+celltype_props
+
+ggplot(celltype_props,
+       aes(x = Sample,
+           y = Percentage,
+           fill = CellType)) +
+  geom_bar(stat = "identity") +
+  theme_classic()
+
+```
+
+## visualize KRT13/FABP5
+```{r}
+FeaturePlot(combined, features = c("KRT13","FABP5"))
+B1 <- SCTransform(B1)
+DefaultAssay(B1) <- "SCT"
+
+SpatialFeaturePlot(B1, features = c("KRT13","FABP5"))
+SpatialFeaturePlot(B1, features = c("KRT13","FABP5"))
+```
+```{r}
+# Define double-positive spots
+combined$KRT13_FABP5 <- ifelse(
+  FetchData(combined, "KRT13")[,1] > 1 &
+  FetchData(combined, "FABP5")[,1] > 1,
+  "Double_Positive",
+  "Other"
+)
+
+DimPlot(combined, group.by = "KRT13_FABP5")
+
+# Prepare SCT object for DE analysis
+#################################################
+
+combined <- PrepSCTFindMarkers(combined)
+
+#################################################
+# KRT13 + FABP5 malignant population
+#################################################
+
+combined$KRT13_FABP5 <- ifelse(
+  FetchData(combined, "KRT13")[,1] > 1 &
+  FetchData(combined, "FABP5")[,1] > 1,
+  "Double_Positive",
+  "Other"
+)
+
+Idents(combined) <- "KRT13_FABP5"
+
+krt13_markers <- FindMarkers(
+  combined,
+  ident.1 = "Double_Positive",
+  ident.2 = "Other"
+)
+
+head(krt13_markers)
+```
+```{r}
+sig_genes <- krt13_markers %>%
+  rownames_to_column("gene") %>%
+  filter(avg_log2FC > 0.5 & p_val_adj < 0.05)
+
+entrez <- mapIds(
+  org.Hs.eg.db,
+  keys = sig_genes$gene,
+  column = "ENTREZID",
+  keytype = "SYMBOL"
+)
+
+ego_krt <- enrichGO(
+  gene = entrez,
+  OrgDb = org.Hs.eg.db,
+  ont = "BP"
+)
+
+dotplot(ego_krt)
+```
+```{r}
+kerat_terms <- grep("keratinocyte", ego_krt@result$Description, value = TRUE)
+
+dotplot(
+  ego_krt,
+  showCategory = c(
+    head(ego_krt@result$Description, 15),
+    kerat_terms
+  )
+)
+```
+```{r}
+dotplot(ego_krt, showCategory = 30)
+```
+
+## Fibroblasts from adjacent tissue show immune activation
+
+```{r}
+#################################################
+# Fibroblast analysis
+#################################################
+
+fibro <- subset(
+  combined,
+  subset = celltype %in% c("Fibroblasts")
+)
+
+DimPlot(fibro, group.by = "sample")
+```
+```{r}
+fibro_sub <- subset(fibro, subset = sample %in% c("Adjacent", "Tumor_Stroma"))
+
+DefaultAssay(fibro_sub) <- "SCT"
+
+fibro_sub <- SCTransform(fibro_sub, verbose = FALSE)
+
+Idents(fibro_sub) <- "sample"
+```
+```{r}
+fibro_sub <- PrepSCTFindMarkers(fibro_sub)
+
+deg <- FindMarkers(
+  fibro_sub,
+  ident.1 = "Tumor_Stroma",
+  ident.2 = "Adjacent",
+  logfc.threshold = 0
+)
+```
+
+```{r}
+sig_genes <- deg %>%
+  rownames_to_column("gene") %>%
+  filter(avg_log2FC < -0.5, p_val_adj < 0.05)
+```
+```{r}
+entrez <- mapIds(
+  org.Hs.eg.db,
+  keys = sig_genes$gene,
+  column = "ENTREZID",
+  keytype = "SYMBOL",
+  multiVals = "first"
+)
+
+entrez <- na.omit(entrez)
+
+ego_adjacent <- enrichGO(
+  gene = entrez,
+  OrgDb = org.Hs.eg.db,
+  keyType = "ENTREZID",
+  ont = "BP"
+)
+
+dotplot(ego_adjacent, showCategory = 20)
+```
+
+```{r}
+library(clusterProfiler)
+
+df <- as.data.frame(ego_adjacent)
+
+ego1 <- ego_adjacent
+ego2 <- ego_adjacent
+
+ego1@result <- df[1:10, ]
+ego2@result <- df[11:20, ]
+
+p1 <- dotplot(ego1, showCategory = 10)
+p2 <- dotplot(ego2, showCategory = 10)
+
+p1
+p2
+```
+
+```{r}
+SpatialFeaturePlot(
+  B1,
+  features = c("Classical1", "Basal1", "EMT1"),
+  ncol = 3
+)
+```
+
